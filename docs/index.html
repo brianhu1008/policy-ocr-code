@@ -97,7 +97,13 @@ const DEFAULT_MAP = [
   { name: '公共意外險', code: '150215PL', keywords: ['公共意外險', '公共意外責任險', '公共意外責任保險'] },
   { name: '營繕承包人意外責任險', code: '150215CL', keywords: ['營繕承包人意外責任', '營繕承包人意外責任險', '營繕承包人意外責任保險'] },
   { name: '雇主意外責任險', code: '150215EL', keywords: ['雇主意外責任險', '雇主意外責任保險'] },
-  { name: '產品責任險', code: '150215PD', keywords: ['產品責任險', '產品責任保險'] }
+  { name: '產品責任險', code: '150215PD', keywords: ['產品責任險', '產品責任保險'] },
+  { name: '業主補償契約責任險', code: '150215EC', keywords: ['業主補償契約責任險', '業主補償契約責任保險'] },
+  { name: '營造綜合保險', code: '150215CA', keywords: ['營造綜合險', '營造綜合保險'] },
+  { name: '安裝工程綜合保險', code: '150215EA', keywords: ['安裝工程綜合險', '安裝工程綜合保險'] },
+  { name: '建築師、技師及消防師(士)專業責任保險', code: '150215PI',
+    keywords: ['建築師技師及消防師士專業責任保險', '建築師技師及消防師專業責任保險', '建築師技師專業責任保險'] },
+  { name: '現金保險', code: '150215MI', keywords: ['現金險', '現金保險'] }
 ];
 const STORE_KEY = 'policyCodeMap.v1';
 let MAP = loadMap();
@@ -162,6 +168,7 @@ function normalize(s) {
   return s
     .replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)) // 全形轉半形
     .replace(/\s+/g, '')       // OCR 常在中文字間插入空白
+    .replace(/[、()・·]/g, '')  // 險種名稱裡的標點（例如「建築師、技師及消防師(士)」）OCR 常漏掉或認錯，比對時不看
     .replace(/[險]/g, '險')
     .replace(FIX_ZEREN, '責任')  // OCR 常把「責任」的「責」認成「貴」等字形相近的字
     .toUpperCase();
@@ -197,7 +204,8 @@ function nearest(text, kw) {
   return best;
 }
 // 容許的錯字數：關鍵字越長容許越多（8 字的「公共意外責任保險」可錯 2 個字）
-const allowedDist = L => L >= 7 ? 2 : L >= 5 ? 1 : 0;
+// 4 個字的（例如「現金保險」）只容許一個相似字
+const allowedDist = L => L >= 7 ? 2 : L >= 5 ? 1 : L >= 4 ? 0.5 : 0;
 
 // 對照表以外的其他險種名稱：只用來判斷「比較像哪一個」，避免把別的險種誤判成對照表裡的險種
 const OTHER_TYPES = ['雇主意外責任保險', '營繕承包人意外責任保險', '營造綜合保險', '安裝工程綜合保險', '電梯意外責任保險',
@@ -218,11 +226,15 @@ function classify(text) {
   const mapped = new Set(MAP.flatMap(m => keywordsOf(m).map(normalize)));
   // 其他險種中，跟標題最接近的距離
   let otherBest = Infinity, otherName = '';
+  const others = [];
   for (const o of OTHER_TYPES) {
     if (mapped.has(normalize(o))) continue;
     const r = nearest(scope, o);
     // 只有本身也夠像的才算競爭者（避免「現金保險」只靠「保險」兩字就被算進來）
-    if (r && r.dist <= allowedDist(r.klen) && r.dist < otherBest) { otherBest = r.dist; otherName = o; }
+    if (r && r.dist <= allowedDist(r.klen)) {
+      others.push({ name: normalize(o), dist: r.dist });
+      if (r.dist < otherBest) { otherBest = r.dist; otherName = o; }
+    }
   }
   // 對照表裡每個險種與標題的最近距離
   const cands = [];
@@ -241,8 +253,12 @@ function classify(text) {
   if (top) {
     const { m, best, bestKw } = top;
     // 競爭者：其他對照表險種 + 對照表以外的險種，只算本身也夠像的
-    let rival = otherBest;
-    for (const c of cands.slice(1)) if (c.m.code !== m.code && c.best.dist <= allowedDist(c.best.klen)) rival = Math.min(rival, c.best.dist);
+    // 名稱本身就包含在候選險種名稱裡的不算競爭者（例如「專業責任保險」包含在「建築師…專業責任保險」裡）
+    const topKw = normalize(bestKw);
+    let rival = Infinity;
+    for (const o of others) if (!topKw.includes(o.name)) rival = Math.min(rival, o.dist);
+    for (const c of cands.slice(1)) if (c.m.code !== m.code && c.best.dist <= allowedDist(c.best.klen) &&
+      !topKw.includes(normalize(c.bestKw))) rival = Math.min(rival, c.best.dist);
     const ok = best.dist === 0 ||
       (best.dist <= (t ? allowedDist(best.klen) : Math.min(1, allowedDist(best.klen))) // 找不到標題時從嚴
         && rival - best.dist >= 1); // 必須明顯比其他險種更像
@@ -257,7 +273,9 @@ function classify(text) {
   let title = t ? t.title : '';
   if (t && hits.length) {
     const b = top.best;
-    title = title.slice(0, b.index) + normalize(top.bestKw) + title.slice(b.index + b.len);
+    // 關鍵字就是險種全名時，用對照表上的正式寫法（保留「、」「(士)」等標點）
+    const fix = normalize(top.m.name) === normalize(top.bestKw) ? top.m.name : normalize(top.bestKw);
+    title = title.slice(0, b.index) + fix + title.slice(b.index + b.len);
   }
   return { hits, title, otherName: hits.length || otherBest > 1 ? '' : otherName };
 }
