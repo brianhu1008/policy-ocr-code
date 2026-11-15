@@ -156,11 +156,14 @@ document.getElementById('importFile').onchange = async e => {
 };
 
 // ---------- 文字正規化與比對 ----------
+// 「貴任」「具任」「員任」…在要保書裡一定是「責任」
+const FIX_ZEREN = /[貴具員貢賁焉債]任/g;
 function normalize(s) {
   return s
     .replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)) // 全形轉半形
     .replace(/\s+/g, '')       // OCR 常在中文字間插入空白
     .replace(/[險]/g, '險')
+    .replace(FIX_ZEREN, '責任')  // OCR 常把「責任」的「責」認成「貴」等字形相近的字
     .toUpperCase();
 }
 // OCR 常認錯的相似字（字形接近），算半個錯字
@@ -250,7 +253,13 @@ function classify(text) {
       corrected: best.dist > 0 && best.strict === 0,
       name: m.name, code: m.code, kw: bestKw });
   }
-  return { hits, title: t ? t.title : '', otherName: hits.length || otherBest > 1 ? '' : otherName };
+  // 顯示用標題：認出險種時，把 OCR 認錯的那一段換成正確的險種名稱（例如「公其意外」→「公共意外」）
+  let title = t ? t.title : '';
+  if (t && hits.length) {
+    const b = top.best;
+    title = title.slice(0, b.index) + normalize(top.bestKw) + title.slice(b.index + b.len);
+  }
+  return { hits, title, otherName: hits.length || otherBest > 1 ? '' : otherName };
 }
 
 // ---------- PDF 讀取 / OCR ----------
@@ -543,7 +552,7 @@ async function handleFiles(files) {
           selected: !!(hit && hit.exact && pos && !filled) });
       }
       RESULTS.push({ file: f.name, fileObj: f, pages: pages.length, forms,
-        raw: pages.map(pg => `── 第 ${pg.page} 頁 ──\n` + pg.text).join('\n') });
+        raw: pages.map(pg => `── 第 ${pg.page} 頁 ──\n` + pg.text.replace(FIX_ZEREN, '責任')).join('\n') });
     } catch (err) {
       RESULTS.push({ file: f.name, forms: [], error: err.message || String(err) });
     }
