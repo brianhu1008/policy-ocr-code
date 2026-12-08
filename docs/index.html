@@ -170,7 +170,7 @@ document.getElementById('importFile').onchange = async e => {
 
 // ---------- 文字正規化與比對 ----------
 // 「貴任」「具任」「員任」…在要保書裡一定是「責任」
-const FIX_ZEREN = /[貴具員貢賁焉債]任/g;
+const FIX_ZEREN = /[貴具員貢賁焉債喜]任/g;
 function normalize(s) {
   return s
     .replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)) // 全形轉半形
@@ -181,7 +181,7 @@ function normalize(s) {
     .toUpperCase();
 }
 // OCR 常認錯的相似字（字形接近），算半個錯字
-const CONFUSABLE = ['責貴賁債具員貢焉', '任仕住', '險檢驗儉', '保堡你係', '意憲', '外夕', '共其', '公分', '營螢', '繕膳', '雇僱選', '書晝畫守', '產彥', '物沕', '承丞', '包句', '造違', '綜粽', '合含', '業棠', '主王', '人入八', '電雷', '梯稀', '品晶', '專傳', '竊竄', '盜盗'];
+const CONFUSABLE = ['責貴賁債具員貢焉喜', '任仕住', '險檢驗儉陰', '保堡你係', '意憲', '外夕', '共其', '公分', '營螢', '繕膳', '雇僱選', '書晝畫守', '產彥', '物沕', '承丞', '包句', '造違', '綜粽', '合含', '業棠', '主王', '人入八', '電雷', '梯稀', '品晶', '專傳', '竊竄', '盜盗'];
 const CONF = new Map();
 CONFUSABLE.forEach(g => { for (const a of g) for (const b of g) if (a !== b) CONF.set(a + b, 0.5); });
 const subCost = (a, b, confCost = 0.5) => a === b ? 0 : (CONF.has(a + b) ? confCost : 1);
@@ -227,8 +227,20 @@ function findTitle(text) {
   while ((m = re.exec(text))) if (/[險檢驗儉]/.test(m[1])) return { title: m[1], index: m.index };
   return null;
 }
+// 有些要保書的標題是總稱（例如「財產險暨責任險要保書」），真正的險種寫在「承保險種」底下
+const COVER_RE = /承[保堡][險檢驗儉][種稱積]/;
+const COVER_LEN = 18; // 只看「承保險種」後面這麼多字（最長的險種名稱 16 字），避免看到下面的地址等內文
 function classify(text) {
-  const t = findTitle(text);
+  const r = classifyIn(text, findTitle(text));
+  if (r.hits.length || !r.title) return r;
+  const k = text.search(COVER_RE);
+  if (k < 0) return r;
+  const r2 = classifyIn(text, { title: text.substr(k + 4, COVER_LEN), index: k + 4 });
+  if (!r2.hits.length) return r;
+  // 顯示用標題：原本的標題，加上承保險種
+  return { hits: r2.hits, title: r.title + '（承保險種：' + r2.hits[0].name + '）', otherName: '' };
+}
+function classifyIn(text, t) {
   const scope = t ? t.title : text, offset = t ? t.index : 0;
   const mapped = new Set(MAP.flatMap(m => keywordsOf(m).map(normalize)));
   // 其他險種中，跟標題最接近的距離
@@ -429,7 +441,9 @@ async function ocrBand(page, yTop, yBot, worker, lumMax = 175) {
 }
 // 從頁面影像找出欄位所在的表格格子：左邊的直線（欄位名稱格的右框）、上下兩條橫線。
 // 有了格子，編碼就能放在格子正中間，不會壓到框線或欄位名稱。
-async function refineCell(pdf, pos) {
+// 先用較深的門檻找框線；影印得較淡（框線是淺灰色）找不到時再用較淺的門檻
+async function refineCell(pdf, pos) { return (await refineCellAt(pdf, pos, 200)) || refineCellAt(pdf, pos, 230); }
+async function refineCellAt(pdf, pos, lumMax) {
   const page = await pdf.getPage(pos.page + 1);
   const s = 3, vp = page.getViewport({ scale: s }), dv = disp(vp);
   const [, top] = dv.toVp(0, pos.y + pos.size + 16), [, bot] = dv.toVp(0, pos.y - 14);
@@ -441,14 +455,17 @@ async function refineCell(pdf, pos) {
   ctx.translate(0, -top);
   await page.render({ canvasContext: ctx, viewport: vp }).promise;
   const d = ctx.getImageData(0, 0, canvas.width, h).data, W = canvas.width;
-  const dark = (x, y) => { const i = (y * W + x) * 4, r = d[i], g = d[i + 1], b = d[i + 2]; return 0.3 * r + 0.59 * g + 0.11 * b < 200 && r - Math.max(g, b) <= 40; };
+  const dark = (x, y) => { const i = (y * W + x) * 4, r = d[i], g = d[i + 1], b = d[i + 2]; return 0.3 * r + 0.59 * g + 0.11 * b < lumMax && r - Math.max(g, b) <= 40; };
   const [xL] = dv.toVp(pos.x - 6, 0), [xR] = dv.toVp(pos.gapEnd - 2, 0);
   const x0 = Math.max(0, Math.round(xL)), x1 = Math.min(W - 1, Math.round(xR));
   if (x1 - x0 < 20) return null;
-  // 橫線：整段都是深色的列
+  const vlines = []; // 所有直線（畫面座標 pt），給「沒有字第、欄位只是一個空格子」的版面用
+  // 橫線：整段都是深色的列。掃描檔常有一點點歪斜，一條線會分散在上下相鄰的兩列，所以上下各多看一列
+  const darkH = (x, y) => dark(x, y) || (y > 0 && dark(x, y - 1)) || (y < h - 1 && dark(x, y + 1));
+  const darkV = (x, y) => dark(x, y) || (x > 0 && dark(x - 1, y)) || (x < W - 1 && dark(x + 1, y));
   const lines = [];
   for (let y = 0; y < h; y++) {
-    let n = 0; for (let x = x0; x <= x1; x++) if (dark(x, y)) n++;
+    let n = 0; for (let x = x0; x <= x1; x++) if (darkH(x, y)) n++;
     if (n / (x1 - x0 + 1) > 0.8) lines.push(y);
   }
   const cy = dv.toVp(0, pos.y + pos.size * 0.4)[1] - top; // 換算成這條橫帶裡的座標
@@ -457,11 +474,15 @@ async function refineCell(pdf, pos) {
   // 直線：在上下橫線之間幾乎整段都是深色的欄（取最右邊那條，就是欄位名稱格的右框）
   let border = null;
   for (let x = x0; x <= x1 - 10 * s; x++) {
-    let n = 0; for (let y = above + 2; y < below - 1; y++) if (dark(x, y)) n++;
-    if (n / Math.max(1, below - above - 3) > 0.85) border = x;
+    let n = 0; for (let y = above + 2; y < below - 1; y++) if (darkV(x, y)) n++;
+    if (n / Math.max(1, below - above - 3) > 0.85) {
+      border = x;
+      const px = dv.toDisp(x, 0)[0];
+      if (!vlines.length || px - vlines[vlines.length - 1] > 2) vlines.push(px); // 同一條線的相鄰像素只記一次
+    }
   }
   const toPt = (x, y) => dv.toDisp(x, y + top);
-  return { top: toPt(0, above)[1], bottom: toPt(0, below)[1], border: border == null ? null : toPt(border, 0)[0] };
+  return { top: toPt(0, above)[1], bottom: toPt(0, below)[1], border: border == null ? null : toPt(border, 0)[0], vlines };
 }
 
 // 找出最像「保險單號碼 字第 號本單係 字第 號續保」的那一行
@@ -538,6 +559,25 @@ function locateField(chars, label) {
   return { page: last.page, x: last.x1, y: last.y, size: last.size, gapEnd: next ? next.x0 : last.x1 + 150 };
 }
 
+// 欄位名稱 OCR 認錯幾個字（例如「保險單號碼」→「佐險單號向」）時，找同一行最像的那一段。
+// 這種版面（例如財產險暨責任險要保書）欄位就是名稱右邊的一個空格子，格子範圍之後用表格直線決定。
+function locateFieldFuzzy(chars, label) {
+  const lab = normalize(label); if (lab.length < 4) return null;
+  const seq = chars.filter(ch => normalize(ch.c));
+  const str = seq.map(ch => normalize(ch.c)).join('');
+  let best = null;
+  for (let i = 0; i + lab.length <= str.length; i++) {
+    const win = seq.slice(i, i + lab.length);
+    if (win.some(ch => ch.page !== win[0].page || Math.abs(ch.y - win[0].y) > 4)) continue; // 要在同一行
+    const d = lev(str.substr(i, lab.length), lab);
+    if (d <= 2 && (!best || d < best.d)) best = { d, win };
+  }
+  if (!best) return null;
+  const w = best.win, last = w[w.length - 1];
+  return { page: last.page, x: last.x1, y: Math.min(...w.map(c => c.y)), size: Math.max(...w.map(c => c.size), 6),
+    gapEnd: null, byLines: true, fallback: true };
+}
+
 // 把勾選的每一頁各自的編碼填入，匯出成一個 PDF
 async function exportFilled(r) {
   const items = r.forms.filter(f => f.selected && f.hit && f.pos);
@@ -594,8 +634,21 @@ async function handleFiles(files) {
           pos = await ocrFieldPass(pages.pdf, pg.page);
           filled = !!(pos && pos.filledHint);
         }
+        if (!pos && hit) {
+          // 沒有「字第」的版面：用表格直線找出欄位名稱右邊那一格
+          const p = locateFieldFuzzy(pg.chars, label);
+          if (p) {
+            const pw = (await pages.pdf.getPage(pg.page)).getViewport({ scale: 1 }).width;
+            p.gapEnd = Math.min(pw - 10, p.x + 260); // 只看欄位附近：掃描檔有點歪時，離太遠的框線會偏掉
+            let cell = null; try { cell = await refineCell(pages.pdf, p); } catch (e) {}
+            const vl = cell ? cell.vlines : [];
+            const border = vl.find(x => x >= p.x - 10);
+            const end = border != null && vl.find(x => x > border + 20);
+            if (end) { p.gapEnd = end; p.x = border; cell.border = border; p.cell = cell; pos = p; }
+          }
+        }
         if (pos) {
-          try { pos.cell = await refineCell(pages.pdf, pos); } catch (e) { pos.cell = null; }
+          if (!pos.byLines) try { pos.cell = await refineCell(pages.pdf, pos); } catch (e) { pos.cell = null; }
           // 寫入時要換回 PDF 內部座標，並知道頁面旋轉幾度
           const pgObj = await pages.pdf.getPage(pg.page), v1 = pgObj.getViewport({ scale: 1 });
           pos.rot = pgObj.rotate || 0;
