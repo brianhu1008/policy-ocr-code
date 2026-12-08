@@ -103,7 +103,12 @@ const DEFAULT_MAP = [
   { name: '安裝工程綜合保險', code: '150215EA', keywords: ['安裝工程綜合險', '安裝工程綜合保險'] },
   { name: '建築師、技師及消防師(士)專業責任保險', code: '150215PI',
     keywords: ['建築師技師及消防師士專業責任保險', '建築師技師及消防師專業責任保險', '建築師技師專業責任保險'] },
-  { name: '現金保險', code: '150215MI', keywords: ['現金險', '現金保險'] }
+  { name: '現金保險', code: '150215MI', keywords: ['現金險', '現金保險'] },
+  { name: '長照機構責任保險', code: '150215LC', keywords: ['長照機構責任保險', '長照機構', '長照'] },
+  { name: '新寵物綜合保險', code: '150215PET', keywords: ['新寵物綜合保險', '新寵物', '寵物'] },
+  { name: '教職員責任', code: '150215PI', keywords: ['教職員責任', '教職', '職員'] },
+  { name: '藥師與藥劑生', code: '150215PH', keywords: ['藥師與藥劑生', '藥師'] },
+  { name: '托育人員', code: '150215PI', keywords: ['托育人員', '托育'] }
 ];
 const STORE_KEY = 'policyCodeMap.v1';
 let MAP = loadMap();
@@ -114,8 +119,10 @@ function loadMap() {
     const m = JSON.parse(localStorage.getItem(STORE_KEY));
     if (Array.isArray(m) && m.length) {
       // 已存的對照表保留使用者的修改，但補上新版預設裡還沒有的險種
-      const codes = new Set(m.map(x => x.code));
-      return m.concat(defs.filter(d => !codes.has(d.code)));
+      // 以名稱判斷（同一個代號可以有好幾個險種，例如 150215PI）
+      const key = s => (s || '').replace(/\s+/g, '');
+      const names = new Set(m.map(x => key(x.name)));
+      return m.concat(defs.filter(d => !names.has(key(d.name))));
     }
   } catch (e) {}
   return defs;
@@ -242,6 +249,8 @@ function classify(text) {
     if (!m.code) continue;
     let best = null, bestKw = '';
     for (const kw of keywordsOf(m)) {
+      // 找不到標題時是比對整頁內文，太短的關鍵字（例如「長照」「藥師」）容易在內文誤中，不用
+      if (!t && normalize(kw).length < 4) continue;
       const r = nearest(scope, kw);
       if (r && (!best || r.dist < best.dist || (r.dist === best.dist && r.klen > best.klen))) { best = r; bestKw = kw; }
     }
