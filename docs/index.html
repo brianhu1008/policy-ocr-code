@@ -51,7 +51,7 @@
     </div>
     <div class="row" style="margin-top:8px">
       <label class="chk">編碼填入欄位：<input type="text" id="fieldLabel" value="保險單號碼" style="width:140px"></label>
-      <label class="chk">字級：<input type="text" id="fontSize" value="10" style="width:50px"></label>
+      <label class="chk">字級：<input type="text" id="fontSize" value="12" style="width:50px"></label>
     </div>
     <p id="status" class="muted" style="margin:8px 0 0"></p>
   </section>
@@ -591,7 +591,7 @@ async function exportFilled(r) {
     // 可用的寬度：左邊是欄位名稱格的右框（找不到就用欄位名稱結尾），右邊是「字第」
     const left = cell && cell.border != null ? cell.border + 3 : pos.x + (pos.rightAlign ? 8 : 2);
     const right = pos.gapEnd - 3;
-    let size = parseFloat(document.getElementById('fontSize').value) || 10;
+    let size = parseFloat(document.getElementById('fontSize').value) || 12;
     while (size > 6 && font.widthOfTextAtSize(code, size) > right - left) size -= 0.5; // 空間不夠就縮小字
     const tw = font.widthOfTextAtSize(code, size);
     const x = right - left > tw ? left + (right - left - tw) / 2 : left;
