@@ -592,7 +592,7 @@ async function exportFilled(r) {
     const left = cell && cell.border != null ? cell.border + 3 : pos.x + (pos.rightAlign ? 8 : 2);
     const right = pos.gapEnd - 3;
     let size = parseFloat(document.getElementById('fontSize').value) || 12;
-    while (size > 6 && font.widthOfTextAtSize(code, size) > right - left) size -= 0.5; // 空間不夠就縮小字
+    // 字級固定用設定的大小，不自動縮小；格子放不下時從格子左邊開始寫
     const tw = font.widthOfTextAtSize(code, size);
     const x = right - left > tw ? left + (right - left - tw) / 2 : left;
     // 垂直位置：找得到格子上下框線就放在正中間，否則對齊欄位名稱的底線
