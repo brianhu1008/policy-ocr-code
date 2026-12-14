@@ -588,13 +588,11 @@ async function exportFilled(r) {
   for (const f of items) {
     const { pos } = f, code = f.hit.code;
     const cell = pos.cell;
-    // 可用的寬度：左邊是欄位名稱格的右框（找不到就用欄位名稱結尾），右邊是「字第」
+    // 起點：欄位名稱格的右框（找不到就用欄位名稱結尾）
     const left = cell && cell.border != null ? cell.border + 3 : pos.x + (pos.rightAlign ? 8 : 2);
-    const right = pos.gapEnd - 3;
     let size = parseFloat(document.getElementById('fontSize').value) || 12;
-    // 字級固定用設定的大小，不自動縮小；格子放不下時從格子左邊開始寫
-    const tw = font.widthOfTextAtSize(code, size);
-    const x = right - left > tw ? left + (right - left - tw) / 2 : left;
+    // 字級固定用設定的大小，不自動縮小
+    const x = left; // 靠左對齊：從格子左邊（欄位名稱格的右框）開始寫
     // 垂直位置：找得到格子上下框線就放在正中間，否則對齊欄位名稱的底線
     const y = cell ? (cell.top + cell.bottom) / 2 - size * 0.35 : pos.y;
     // 換回 PDF 內部座標；頁面有旋轉時文字跟著轉，畫面上看起來才是橫式
