@@ -302,18 +302,23 @@ function classifyIn(text, t) {
 }
 
 // ---------- PDF 讀取 / OCR ----------
-let ocrWorker = null;
-async function getWorker() {
-  if (!ocrWorker) {
-    setStatus('第一次使用 OCR，正在下載繁體中文辨識模型（約 10 MB，之後會快取）…');
-    ocrWorker = await Tesseract.createWorker('chi_tra');
+// 同時開好幾個 OCR 引擎，好幾頁一起辨識（依電腦的 CPU 核心數，最多 4 個）
+const OCR_WORKERS = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1));
+let ocrPool = [], ocrPoolInit = null;
+async function getWorkers() {
+  if (!ocrPoolInit) {
+    setStatus('正在載入 OCR 繁體中文辨識模型（第一次使用要下載約 10 MB，之後會快取）…');
+    ocrPoolInit = Promise.all(Array.from({ length: OCR_WORKERS }, () => Tesseract.createWorker('chi_tra')))
+      .then(ws => (ocrPool = ws), e => { ocrPoolInit = null; throw e; });
   }
-  return ocrWorker;
+  return ocrPoolInit;
 }
+async function getWorker() { return (await getWorkers())[0]; } // 第二次 OCR（找欄位）用第一個引擎
 // 一頁一頁讀：一個 PDF 裡可能有好幾份不同險種的要保書（例如送件清單 + 公共意外 + 營繕 + 雇主…），
 // 每一頁各自判斷險種、各自找「保險單號碼」欄位。
 const PSM_DEFAULT = '6'; // Tesseract.js 預設的版面模式（單一文字區塊），第二次 OCR 用完要改回來
-const OCR_TOP = 0.45; // 只 OCR 頁面上方 45%（標題和保險單號碼都在上方），速度快一倍以上
+const OCR_TITLE_CM = 6;  // 先只 OCR 表頭往下 6 公分，看有沒有要保書標題
+const OCR_TOP = 0.45;    // 是要保書才 OCR 頁面上方 45%（A4 約 13.4 公分：標題、保險單號碼、承保險種都在這裡）
 
 // 座標一律用「畫面上看到的頁面」：x 往右、y 往上、單位 pt。
 // 掃描檔常把頁面存成旋轉 90/270 度，PDF 內部座標和畫面方向不同；
@@ -326,51 +331,76 @@ const disp = vp => ({
 async function readPdf(file, onProgress) {
   const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
   const forceOcr = document.getElementById('forceOcr').checked;
-  const pages = [];
-  for (let p = 1; p <= pdf.numPages; p++) {
-    const page = await pdf.getPage(p);
-    let pageText = '', pageChars = [], usedOcr = false;
-    if (!forceOcr) {
-      const tc = await page.getTextContent();
-      pageText = tc.items.map(it => it.str).join('');
-      const v1 = page.getViewport({ scale: 1 }), d1 = disp(v1);
-      const toD = (ux, uy) => d1.toDisp(...v1.convertToViewportPoint(ux, uy)); // PDF 內部座標 → 畫面座標
-      for (const it of tc.items) {
-        const s = [...it.str]; if (!s.length) continue;
-        const [a, b, , , e, f] = it.transform;
-        const size = Math.hypot(a, b) || 9, cw = (it.width || size * s.length) / s.length;
-        const ux = a / size, uy = b / size; // 文字前進方向（PDF 內部座標）
-        s.forEach((c, k) => {
-          const [x0, y] = toD(e + ux * cw * k, f + uy * cw * k), [x1] = toD(e + ux * cw * (k + 1), f + uy * cw * (k + 1));
-          pageChars.push({ c, page: p - 1, x0: Math.min(x0, x1), x1: Math.max(x0, x1), y, size });
-        });
-      }
+  const n = pdf.numPages, pages = new Array(n);
+  // 每個 OCR 引擎（slot）各自拿下一頁來辨識，好幾頁同時進行；引擎等到真的要 OCR 時才載入
+  let next = 1, done = 0;
+  onProgress(`讀取中（共 ${n} 頁）…`);
+  await Promise.all(Array.from({ length: OCR_WORKERS }, async (_, slot) => {
+    while (next <= n) {
+      const p = next++;
+      pages[p - 1] = await readPage(pdf, p, slot, forceOcr, n > 1); // 只有一頁的檔案幾乎都是要保書，不用先看標題
+      onProgress(`已讀取 ${++done}/${n} 頁…`);
     }
-    // 頁面沒有「要保書」字樣（掃描圖，或表格字樣是圖形、只有填寫的資料是文字）→ 做 OCR，和原有文字合併
-    const nt = normalize(pageText);
-    if (!/要保/.test(nt)) {
-      onProgress(`第 ${p}/${pdf.numPages} 頁 OCR 中…`);
-      const vp = page.getViewport({ scale: 2.5 });
-      const canvas = document.createElement('canvas');
-      canvas.width = vp.width; canvas.height = Math.ceil(vp.height * OCR_TOP);
-      await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
-      const w = await getWorker();
-      const { data } = await w.recognize(canvas);
-      const textChars = pageChars; pageChars = [];
-      for (const wd of (data.words || [])) {
-        const s = [...wd.text]; if (!s.length) continue;
-        const dv = disp(vp);
-        const [ax, ay] = dv.toDisp(wd.bbox.x0, wd.bbox.y1), [bx, by] = dv.toDisp(wd.bbox.x1, wd.bbox.y0);
-        const cw = (bx - ax) / s.length, size = Math.abs(by - ay);
-        s.forEach((c, k) => pageChars.push({ c, page: p - 1, x0: ax + cw * k, x1: ax + cw * (k + 1), y: Math.min(ay, by), size }));
-      }
-      pageChars.push(...textChars); // OCR 文字放前面（標題、欄位名稱），PDF 原有文字放後面
-      pageText = data.text + '\n' + pageText; usedOcr = true;
-    } else onProgress(`第 ${p}/${pdf.numPages} 頁讀取文字…`);
-    pages.push({ page: p, text: pageText, chars: pageChars, usedOcr });
-  }
+  }));
   pages.pdf = pdf;
   return pages;
+}
+
+async function readPage(pdf, p, slot, forceOcr, probe) {
+  const page = await pdf.getPage(p);
+  let pageText = '', pageChars = [], usedOcr = false;
+  if (!forceOcr) {
+    const tc = await page.getTextContent();
+    pageText = tc.items.map(it => it.str).join('');
+    const v1 = page.getViewport({ scale: 1 }), d1 = disp(v1);
+    const toD = (ux, uy) => d1.toDisp(...v1.convertToViewportPoint(ux, uy)); // PDF 內部座標 → 畫面座標
+    for (const it of tc.items) {
+      const s = [...it.str]; if (!s.length) continue;
+      const [a, b, , , e, f] = it.transform;
+      const size = Math.hypot(a, b) || 9, cw = (it.width || size * s.length) / s.length;
+      const ux = a / size, uy = b / size; // 文字前進方向（PDF 內部座標）
+      s.forEach((c, k) => {
+        const [x0, y] = toD(e + ux * cw * k, f + uy * cw * k), [x1] = toD(e + ux * cw * (k + 1), f + uy * cw * (k + 1));
+        pageChars.push({ c, page: p - 1, x0: Math.min(x0, x1), x1: Math.max(x0, x1), y, size });
+      });
+    }
+  }
+  // 頁面沒有「要保書」字樣（掃描圖，或表格字樣是圖形、只有填寫的資料是文字）→ 做 OCR，和原有文字合併
+  const nt = normalize(pageText);
+  if (!/要保/.test(nt)) {
+    // 分段 OCR（從表頭往下）：
+    // 1. 先看 0–6 公分的標題：沒有「…險要保書」標題就不是要保書（送件清單、說明…），直接換下一頁，不用再往下辨識
+    //    （只有一頁的檔案跳過這步，直接做第 2 步）
+    // 2. 是要保書：完整辨識頁面上方 45%（A4 約 13.4 公分：標題、保險單號碼欄位、承保險種）。
+    //    一次辨識整塊才準：切成好幾段時，切到表格那一行字就會認錯
+    const vp = page.getViewport({ scale: 2.5 }), dv = disp(vp), cm = 72 / 2.54 * vp.scale;
+    const full = document.createElement('canvas');
+    full.width = vp.width; full.height = Math.ceil(vp.height * OCR_TOP);
+    await page.render({ canvasContext: full.getContext('2d'), viewport: vp }).promise;
+    const w = (await getWorkers())[slot];
+    const ocrPart = async toCm => {
+      const h = Math.min(full.height, Math.round(toCm * cm));
+      if (h < 20) return { text: '', chars: [] };
+      const part = document.createElement('canvas');
+      part.width = full.width; part.height = h;
+      part.getContext("2d").drawImage(full, 0, 0);
+      const { data } = await w.recognize(part);
+      const chars = [];
+      for (const wd of (data.words || [])) {
+        const s = [...wd.text]; if (!s.length) continue;
+        const [ax, ay] = dv.toDisp(wd.bbox.x0, wd.bbox.y1), [bx, by] = dv.toDisp(wd.bbox.x1, wd.bbox.y0);
+        const cw = (bx - ax) / s.length, size = Math.abs(by - ay);
+        s.forEach((c, k) => chars.push({ c, page: p - 1, x0: ax + cw * k, x1: ax + cw * (k + 1), y: Math.min(ay, by), size }));
+      }
+      return { text: data.text, chars };
+    };
+    const textChars = pageChars;
+    let o = probe ? await ocrPart(OCR_TITLE_CM) : null;
+    if (!o || findTitle(normalize(o.text + pageText))) o = await ocrPart(Infinity); // 整塊（上方 45%）
+    pageChars = o.chars.concat(textChars); // OCR 文字放前面（標題、欄位名稱），PDF 原有文字放後面
+    pageText = o.text + '\n' + pageText; usedOcr = true;
+  }
+  return { page: p, text: pageText, chars: pageChars, usedOcr };
 }
 
 // 第二次 OCR（只在找不到保險單號碼欄位時）：放大、去掉紅字、用「零散文字」模式，
@@ -618,8 +648,8 @@ async function handleFiles(files) {
     const f = files[i];
     const prefix = `(${i + 1}/${files.length}) ${f.name}：`;
     try {
-      const pages = await readPdf(f, s => setStatus(prefix + s));
       const label = document.getElementById('fieldLabel').value.trim();
+      const pages = await readPdf(f, s => setStatus(prefix + s));
       const forms = [];
       for (const pg of pages) {
         const norm = normalize(pg.text);
@@ -628,12 +658,7 @@ async function handleFiles(files) {
         const hit = hits[0] || null;
         let pos = locateField(pg.chars, label), filled = pos ? fieldHasValue(pg.chars, pos) : false;
         if (!pos && hit) {
-          setStatus(prefix + `第 ${pg.page} 頁再次 OCR 找保險單號碼欄位…`);
-          pos = await ocrFieldPass(pages.pdf, pg.page);
-          filled = !!(pos && pos.filledHint);
-        }
-        if (!pos && hit) {
-          // 沒有「字第」的版面：用表格直線找出欄位名稱右邊那一格
+          // 欄位名稱認錯幾個字：用表格直線找出欄位名稱右邊那一格（不用再 OCR，比較快）
           const p = locateFieldFuzzy(pg.chars, label);
           if (p) {
             const pw = (await pages.pdf.getPage(pg.page)).getViewport({ scale: 1 }).width;
@@ -642,8 +667,13 @@ async function handleFiles(files) {
             const vl = cell ? cell.vlines : [];
             const border = vl.find(x => x >= p.x - 10);
             const end = border != null && vl.find(x => x > border + 20);
-            if (end) { p.gapEnd = end; p.x = border; cell.border = border; p.cell = cell; pos = p; }
+            if (end) { p.gapEnd = end; p.x = border; cell.border = border; p.cell = cell; pos = p; filled = fieldHasValue(pg.chars, pos); }
           }
+        }
+        if (!pos && hit) {
+          setStatus(prefix + `第 ${pg.page} 頁再次 OCR 找保險單號碼欄位…`);
+          pos = await ocrFieldPass(pages.pdf, pg.page);
+          filled = !!(pos && pos.filledHint);
         }
         if (pos) {
           if (!pos.byLines) try { pos.cell = await refineCell(pages.pdf, pos); } catch (e) { pos.cell = null; }
