@@ -228,17 +228,24 @@ function findTitle(text) {
   return null;
 }
 // 有些要保書的標題是總稱（例如「財產險暨責任險要保書」），真正的險種寫在「承保險種」底下
-const COVER_RE = /承[保堡][險檢驗儉][種稱積]/;
-const COVER_LEN = 18; // 只看「承保險種」後面這麼多字（最長的險種名稱 16 字），避免看到下面的地址等內文
+// 「承保險種」OCR 常認錯或漏字（丞保險種、承保驗種、承保種、保險種…），都算
+const COVER_RE = /[承丞][保堡你係]?[險檢驗儉陰]?[種稱積穫]|[保堡][險檢驗儉陰][種稱積穫]/g;
+const COVER_LEN = 20; // 只看「承保險種」後面這麼多個中文字（最長的險種名稱 16 字），避免看到下面的地址等內文
 function classify(text) {
   const r = classifyIn(text, findTitle(text));
   if (r.hits.length || !r.title) return r;
-  const k = text.search(COVER_RE);
-  if (k < 0) return r;
-  const r2 = classifyIn(text, { title: text.substr(k + 4, COVER_LEN), index: k + 4 });
-  if (!r2.hits.length) return r;
-  // 顯示用標題：原本的標題，加上承保險種
-  return { hits: r2.hits, title: r.title + '（承保險種：' + r2.hits[0].name + '）', otherName: '' };
+  // 頁面上可能有好幾個「承保險種」字樣（例如條款說明），每一個都試，第一個認得出險種的為準
+  for (const m of text.matchAll(COVER_RE)) {
+    const k = m.index + m[0].length;
+    // 只留中文字：OCR 常在險種名稱前後多出表格線「|」、英數字等雜訊
+    const scope = (text.slice(k, k + COVER_LEN * 2).match(/[一-鿿]/g) || []).join('').slice(0, COVER_LEN);
+    const r2 = classifyIn(scope, { title: scope, index: 0 });
+    // 險種名稱要緊接在「承保險種」後面（容許前面多 3 個雜字），避免從內文「保險種類…」後面的字誤判
+    if (!r2.hits.length || r2.hits[0].index > 3) continue;
+    // 顯示用標題：原本的標題，加上承保險種
+    return { hits: r2.hits, title: r.title + '（承保險種：' + r2.hits[0].name + '）', otherName: '' };
+  }
+  return r;
 }
 function classifyIn(text, t) {
   const scope = t ? t.title : text, offset = t ? t.index : 0;
@@ -319,6 +326,7 @@ async function getWorker() { return (await getWorkers())[0]; } // 第二次 OCR�
 const PSM_DEFAULT = '6'; // Tesseract.js 預設的版面模式（單一文字區塊），第二次 OCR 用完要改回來
 const OCR_TITLE_CM = 6;  // 先只 OCR 表頭往下 6 公分，看有沒有要保書標題
 const OCR_TOP = 0.45;    // 是要保書才 OCR 頁面上方 45%（A4 約 13.4 公分：標題、保險單號碼、承保險種都在這裡）
+const OCR_LOWER = 0.75;  // 認不出險種時（承保險種寫得比較下面），再往下辨識到頁面 75%
 
 // 座標一律用「畫面上看到的頁面」：x 往右、y 往上、單位 pt。
 // 掃描檔常把頁面存成旋轉 90/270 度，PDF 內部座標和畫面方向不同；
@@ -397,6 +405,18 @@ async function readPage(pdf, p, slot, forceOcr, probe) {
     const textChars = pageChars;
     let o = probe ? await ocrPart(OCR_TITLE_CM) : null;
     if (!o || findTitle(normalize(o.text + pageText))) o = await ocrPart(Infinity); // 整塊（上方 45%）
+    // 3. 是要保書但認不出險種（例如「財產險暨責任險」總稱，承保險種寫得比較下面）→ 再往下辨識到頁面 75%
+    const nt2 = normalize(o.text + pageText);
+    if (findTitle(nt2) && !classify(nt2).hits.length) {
+      const y0 = Math.floor(vp.height * (OCR_TOP - 0.03)), y1 = Math.ceil(vp.height * OCR_LOWER); // 和上一段重疊一點，避免切到同一行
+      const band = document.createElement('canvas');
+      band.width = vp.width; band.height = y1 - y0;
+      const bctx = band.getContext('2d');
+      bctx.translate(0, -y0);
+      await page.render({ canvasContext: bctx, viewport: vp }).promise;
+      const { data } = await w.recognize(band);
+      o = { text: o.text + '\n' + data.text, chars: o.chars }; // 只用來判斷險種，欄位位置還是用上面那塊
+    }
     pageChars = o.chars.concat(textChars); // OCR 文字放前面（標題、欄位名稱），PDF 原有文字放後面
     pageText = o.text + '\n' + pageText; usedOcr = true;
   }
