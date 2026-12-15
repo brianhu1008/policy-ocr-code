@@ -41,7 +41,7 @@
 <body>
 <main>
   <h1>要保書險種辨識</h1>
-  <p class="sub">上傳要保書 PDF，自動辨識險種並帶入編碼。文字型 PDF 直接讀取，掃描檔改用 OCR（繁體中文）。所有處理都在你的電腦上進行，檔案不會上傳。</p>
+  <p class="sub">上傳要保書 PDF，自動辨識險種並帶入編碼。文字型 PDF 直接讀取，掃描檔改用 OCR（繁體中文）。所有處理都在你的電腦上進行，檔案不會上傳。<span class="muted">（版本 2026-12-15b）</span></p>
 
   <section>
     <h2>1. 上傳 PDF</h2>
@@ -106,7 +106,7 @@ const DEFAULT_MAP = [
   { name: '現金保險', code: '150215MI', keywords: ['現金險', '現金保險'] },
   { name: '長照機構責任保險', code: '150215LC', keywords: ['長照機構責任保險', '長照機構', '長照'] },
   { name: '新寵物綜合保險', code: '150215PET', keywords: ['新寵物綜合保險', '新寵物', '寵物'] },
-  { name: '教職員責任', code: '150215PI', keywords: ['教職員責任', '教職', '職員'] },
+  { name: '教職員責任保險', code: '150215PI', keywords: ['教職員責任保險', '教職員責任', '教職', '職員'] },
   { name: '藥師與藥劑生', code: '150215PH', keywords: ['藥師與藥劑生', '藥師'] },
   { name: '托育人員', code: '150215PI', keywords: ['托育人員', '托育'] }
 ];
@@ -121,6 +121,14 @@ function loadMap() {
       // 已存的對照表保留使用者的修改，但補上新版預設裡還沒有的險種
       // 以名稱判斷（同一個代號可以有好幾個險種，例如 150215PI）
       const key = s => (s || '').replace(/\s+/g, '');
+      // 改過名稱的預設險種：舊名稱改成新名稱，補上新關鍵字（避免同一險種出現兩筆）
+      const RENAMED = { '教職員責任': '教職員責任保險' };
+      for (const x of m) {
+        const nn = RENAMED[key(x.name)]; if (!nn) continue;
+        const d = defs.find(d => d.name === nn);
+        x.name = nn;
+        if (d) x.keywords = [...new Set([...d.keywords, ...(x.keywords || [])])];
+      }
       const names = new Set(m.map(x => key(x.name)));
       return m.concat(defs.filter(d => !names.has(key(d.name))));
     }
