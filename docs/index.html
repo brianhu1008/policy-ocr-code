@@ -41,7 +41,7 @@
 <body>
 <main>
   <h1>要保書險種辨識</h1>
-  <p class="sub">上傳要保書 PDF，自動辨識險種並帶入編碼。文字型 PDF 直接讀取，掃描檔改用 OCR（繁體中文）。所有處理都在你的電腦上進行，檔案不會上傳。<span class="muted">（版本 2026-12-15b）</span></p>
+  <p class="sub">上傳要保書 PDF，自動辨識險種並帶入編碼。文字型 PDF 直接讀取，掃描檔改用 OCR（繁體中文）。所有處理都在你的電腦上進行，檔案不會上傳。<span class="muted">（版本 2026-12-16）</span></p>
 
   <section>
     <h2>1. 上傳 PDF</h2>
@@ -107,6 +107,7 @@ const DEFAULT_MAP = [
   { name: '長照機構責任保險', code: '150215LC', keywords: ['長照機構責任保險', '長照機構', '長照'] },
   { name: '新寵物綜合保險', code: '150215PET', keywords: ['新寵物綜合保險', '新寵物', '寵物'] },
   { name: '教職員責任保險', code: '150215PI', keywords: ['教職員責任保險', '教職員責任', '教職', '職員'] },
+  { name: '護理人員專業責任保險', code: '150215NS', keywords: ['護理人員專業責任保險', '護理人員', '護理'] },
   { name: '藥師與藥劑生', code: '150215PH', keywords: ['藥師與藥劑生', '藥師'] },
   { name: '托育人員', code: '150215PI', keywords: ['托育人員', '托育'] }
 ];
@@ -541,7 +542,15 @@ async function refineCellAt(pdf, pos, lumMax) {
     }
   }
   const toPt = (x, y) => dv.toDisp(x, y + top);
-  return { top: toPt(0, above)[1], bottom: toPt(0, below)[1], border: border == null ? null : toPt(border, 0)[0], vlines };
+  // 兩條直線之間（畫面座標 pt）深色像素的比例：用來判斷格子是空的還是已經有字
+  const ink = (pa, pb) => {
+    const xa = Math.max(0, Math.round(dv.toVp(pa, 0)[0]) + 3 * s), xb = Math.min(W - 1, Math.round(dv.toVp(pb, 0)[0]) - 3 * s);
+    if (xb - xa < 4) return 1;
+    let n = 0, t = 0;
+    for (let y = above + 3 * s; y < below - 3 * s; y++) for (let x = xa; x < xb; x++) { t++; if (dark(x, y)) n++; }
+    return n / Math.max(1, t);
+  };
+  return { top: toPt(0, above)[1], bottom: toPt(0, below)[1], border: border == null ? null : toPt(border, 0)[0], vlines, ink };
 }
 
 // 找出最像「保險單號碼 字第 號本單係 字第 號續保」的那一行
@@ -606,8 +615,10 @@ function locateField(chars, label) {
   if (idx < 0) {
     // 掃描檔 OCR 常漏掉字距很寬的「保 險 單 號 碼」，改用欄位後面的「字第」定位：編碼寫在「字第」左邊的空格
     // 只認同一行後面接著「本單係」的那個「字第」（避免抓到抬頭的「國產精字第…號」）
-    const k = str.indexOf('本單係'); if (k < 0) return null;
-    const j = str.lastIndexOf('字第', k); if (j < 0) return null;
+    // OCR 常把「係」認成「條」「保」、「字」認成「宇」
+    const km = str.match(/本單[係條保系]|單[係條]/); if (!km) return null;
+    const k = km.index;
+    const j = Math.max(str.lastIndexOf('字第', k), str.lastIndexOf('宇第', k)); if (j < 0) return null;
     const a = seq[j];
     if (Math.abs(a.y - seq[k].y) > a.size || k - j > 40) return null;
     return { page: a.page, x: a.x0 - 62, y: a.y, size: a.size, gapEnd: a.x0, fallback: true };
@@ -627,14 +638,57 @@ function locateFieldFuzzy(chars, label) {
   let best = null;
   for (let i = 0; i + lab.length <= str.length; i++) {
     const win = seq.slice(i, i + lab.length);
-    if (win.some(ch => ch.page !== win[0].page || Math.abs(ch.y - win[0].y) > 4)) continue; // 要在同一行
-    const d = lev(str.substr(i, lab.length), lab);
+    const tol = Math.max(4, win[0].size * 0.6); // 字距很寬、掃描有點歪時，同一行的字高低會差一點
+    if (win.some(ch => ch.page !== win[0].page || Math.abs(ch.y - win[0].y) > tol)) continue; // 要在同一行
+    // 同一行右邊常有「續保號碼」「前期關聯號碼」，不能當成「保險單號碼」
+    const sub = str.substr(i, lab.length);
+    if (/[續前關聯期]/.test(sub) || (i > 0 && str[i - 1] === '續' && !/單/.test(sub))) continue;
+    const d = lev(sub, lab);
     if (d <= 2 && (!best || d < best.d)) best = { d, win };
   }
   if (!best) return null;
   const w = best.win, last = w[w.length - 1];
   return { page: last.page, x: last.x1, y: Math.min(...w.map(c => c.y)), size: Math.max(...w.map(c => c.size), 6),
     gapEnd: null, byLines: true, fallback: true };
+}
+
+// 「保險單號碼 | 空格 | 續保號碼 | …」這種版面（沒有「字第」）：如果算出來的位置會蓋到已經有字的地方
+// （例如欄位名稱本身、右邊的「續保號碼」），改寫在欄位名稱右邊第一個空白格子。
+function rowHasZiDi(chars, pos) {
+  const row = chars.filter(ch => ch.page === pos.page && Math.abs(ch.y - pos.y) < Math.max(5, pos.size * 0.8));
+  return /[字宇]第|本單/.test(normalize(row.sort((a, b) => a.x0 - b.x0).map(ch => ch.c).join('')));
+}
+async function fixOverlap(pdf, pos, code) {
+  const pw = (await pdf.getPage(pos.page + 1)).getViewport({ scale: 1 }).width;
+  // 掃描檔有點歪，橫線跨整頁會偏掉，所以一小段一小段看
+  const scan = async (xa, xb) => {
+    const probe = { page: pos.page, x: xa + 6, y: pos.y, size: pos.size, gapEnd: xb + 2 };
+    return (await refineCellAt(pdf, probe, 200)) || (await refineCellAt(pdf, probe, 230));
+  };
+  const size = parseFloat(document.getElementById('fontSize').value) || 12;
+  const cell = pos.cell;
+  const left = cell && cell.border != null ? cell.border + 3 : pos.x + (pos.rightAlign ? 8 : 2);
+  const w = size * 0.6 * code.length;
+  const here = await scan(left - 3, left + w + 3);
+  if (!here || here.ink(left - 3, left + w + 3) < 0.01) return null; // 原本的位置是空的（或看不出來），不用改
+  // 整行的直線
+  let vl = [];
+  for (let xa = 14; xa < pw - 30; xa += 200) {
+    const c = await scan(xa, Math.min(pw - 8, xa + 240));
+    if (c) for (const x of c.vlines) if (!vl.some(v => Math.abs(v - x) < 4)) vl.push(x);
+  }
+  vl.sort((a, b) => a - b);
+  let sawText = false;
+  for (let i = 0; i + 1 < vl.length; i++) {
+    const a = vl[i], b = vl[i + 1];
+    if (b - a < 30) continue;
+    const c = await scan(a, b); if (!c) continue;
+    if (c.ink(a, b) >= 0.01) { sawText = true; continue; }
+    if (sawText && b - a >= Math.min(w, 60)) // 欄位名稱格右邊的第一個空白格子
+      return Object.assign(pos, { x: a, gapEnd: b, byLines: true,
+        cell: { top: c.top, bottom: c.bottom, border: a, vlines: vl } });
+  }
+  return null;
 }
 
 // 把勾選的每一頁各自的編碼填入，匯出成一個 PDF
@@ -706,6 +760,7 @@ async function handleFiles(files) {
         }
         if (pos) {
           if (!pos.byLines) try { pos.cell = await refineCell(pages.pdf, pos); } catch (e) { pos.cell = null; }
+          if (hit && !rowHasZiDi(pg.chars, pos)) try { await fixOverlap(pages.pdf, pos, hit.code); } catch (e) {}
           // 寫入時要換回 PDF 內部座標，並知道頁面旋轉幾度
           const pgObj = await pages.pdf.getPage(pg.page), v1 = pgObj.getViewport({ scale: 1 });
           pos.rot = pgObj.rotate || 0;
